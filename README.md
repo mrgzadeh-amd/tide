@@ -56,6 +56,22 @@ Per-model breakdown:
   ...
 ```
 
+### PDF report
+
+Add `--pdf <path>` to produce a multi-page report:
+
+```bash
+./scripts/score_inferencex.py /tmp/ix-2026-05-11 --hardware mi355x --pdf tide-mi355x.pdf
+```
+
+Three pages:
+1. Overview — headline number + regime bar chart
+2. Per-model breakdown — log-scale bar chart with headline reference line
+3. Per-model × regime heatmap — diagnostic detail, empty cells show where sweep
+   didn't cover the regime
+
+Requires `matplotlib` (the only optional dependency).
+
 ## Comparing two snapshots
 
 ```bash
@@ -102,21 +118,22 @@ tide/
   __init__.py
   score.py         # Core algorithm: regime bins, hierarchical geomean
   inferencex.py    # Loader for InferenceX-app DB dumps
+  report.py        # Matplotlib PDF report renderer (optional, used by --pdf)
 scripts/
   fetch_inferencex_dump.sh   # Download + extract a weekly DB dump
-  score_inferencex.py        # Score one dump
+  score_inferencex.py        # Score one dump (supports --pdf)
   compare_inferencex.py      # Diff two dumps with coverage intersection
 tests/
   test_score.py    # Synthetic-data unit tests
 DESIGN.md          # Methodology, alternatives considered
+LICENSE            # Apache 2.0
 ```
 
 ## Requirements
 
 - Python 3.9+ (uses `statistics.geometric_mean` and `from __future__ import annotations` for forward type syntax)
+- Stdlib only for the score + InferenceX adapter; `matplotlib` only if you use `--pdf`
 - For the InferenceX scripts: `gh` (GitHub CLI), `unzip`
-
-No third-party Python deps — stdlib only.
 
 ## Data source
 

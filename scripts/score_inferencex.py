@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -15,6 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tide.inferencex import load_inferencex_dump
 from tide.score import REGIME_LABELS, compute_tide
+
+
+def _guess_snapshot_label(dump_dir: Path) -> str:
+    """Pull a YYYY-MM-DD date from the dump dir name, if present."""
+    m = re.search(r"\d{4}-\d{2}-\d{2}", dump_dir.name)
+    return m.group(0) if m else ""
 
 
 def main() -> int:
@@ -46,6 +53,12 @@ def main() -> int:
         "--include-disagg",
         action="store_true",
         help="Include disaggregated prefill/decode (default: colocated only)",
+    )
+    p.add_argument(
+        "--pdf",
+        type=Path,
+        default=None,
+        help="If set, also write a multi-page PDF report to this path",
     )
     args = p.parse_args()
 
@@ -85,6 +98,19 @@ def main() -> int:
         )
         print(f"  {m:<14} {s:>14,.0f}  ({cell_count} cells)")
     print()
+
+    if args.pdf is not None:
+        from tide.report import render_pdf
+
+        snapshot_label = _guess_snapshot_label(args.dump_dir)
+        render_pdf(
+            result,
+            args.pdf,
+            hardware=args.hardware,
+            snapshot_label=snapshot_label,
+        )
+        print(f"Wrote PDF report to {args.pdf}")
+
     return 0
 
 
