@@ -1,0 +1,226 @@
+# TIDE — Design
+
+**Throughput × Interactivity Density Envelope**
+
+A single-number inference performance score for LLM serving, computed from a
+full concurrency × TP × ISL/OSL × model sweep, with a regime-aware breakdown
+that prevents the headline from hiding regressions in any one concurrency band.
+
+## Motivation
+
+The InferenceX dashboard plots `Throughput per GPU` against `Interactivity`
+(both higher = better) and reports the Pareto frontier per `(model, ISL/OSL)`.
+Two limitations for tracking performance changes on a fixed system:
+
+1. **Best-point summarization hides regressions.** A change that improves the
+   peak throughput point but degrades the rest of the envelope reads as a win.
+2. **No single comparable number.** Pareto curves are visual; comparing
+   two systems or two snapshots in time requires reducing to a scalar.
+
+TIDE addresses both: every operating point contributes, and the result is one
+scalar per system, plus a 4-element diagnostic vector that exposes which
+concurrency regime moved.
+
+## Inputs
+
+For each operating point `(model, framework, precision, TP, ISL/OSL, concurrency)`:
+
+- `output_tput_per_gpu` — output tokens / sec / GPU (Y axis on InferenceX plots)
+- `mean_intvty` — output tokens / sec / user, i.e. `1/TPOT` (X axis on InferenceX plots)
+
+These map directly to the InferenceX `metrics` schema.
+
+## Score formula
+
+### Per-point score
+
+```
+S(point) = output_tput_per_gpu × mean_intvty
+```
+
+Geometrically, this is the area of the rectangle from origin to the operating
+point on the Throughput-vs-Interactivity plot. Both axes are
+"more is better," and the product penalizes operating points that win on one
+axis only by collapsing on the other.
+
+Units: `tokens² / (sec² × GPU × user)`. The absolute units don't matter for
+relative comparison — what matters is that both factors increase together
+for a real improvement.
+
+### Regime bins
+
+Concurrency spans roughly two orders of magnitude (1 to 256+ on most sweeps)
+and the regimes behave very differently — interactive workloads are
+latency-bound, batch workloads are throughput-bound. A single geomean over
+all concurrencies smooths over regime-specific changes.
+
+Four disjoint log-uniform bins matching the power-of-2 sweep
+(InferenceX default `step_size=2`):
+
+| Regime | Range | Character |
+|--------|-------|-----------|
+| R1 | conc ∈ [1, 4]    | Interactive / latency-dominated |
+| R2 | conc ∈ [5, 16]   | Light multi-user |
+| R3 | conc ∈ [17, 64]  | Moderate batching |
+| R4 | conc ∈ [65, 256] | Heavy batch / saturated throughput |
+
+### Hierarchical geomean
+
+```
+S_regime(cell, r)  = geomean over concurrency points in regime r of S(point)
+S_cell(cell)       = geomean over POPULATED regimes (not all four required)
+S_model(m)         = geomean over cells (framework, precision, TP, ISL/OSL) of S_cell
+TIDE               = geomean over models of S_model
+```
+
+Where a `cell` is the tuple `(model, framework, precision, TP, ISL/OSL)` —
+one identity that gets swept across concurrency.
+
+Each level uses geomean to:
+
+- Weight relative improvements equally (a 2× win on model A and a 50% loss on
+  model B cancel)
+- Resist outliers (one cell improving 10× doesn't dominate)
+- Match the standard SPEC / composite benchmark convention
+
+### Why geomean over *populated* regimes per cell
+
+Real InferenceX sweeps do not uniformly cover R1–R4. Coverage on a recent
+mi355x snapshot:
+
+| Bins covered     | % of cells |
+|------------------|------------|
+| R1+R2+R3+R4      | 37%        |
+| R1+R2+R3 only    | 46%        |
+| Other partial    | 17%        |
+
+Requiring all four would exclude most data. Geomeaning over what's populated
+gives each cell one score; the per-cell scores are then equal-weighted across
+the model. As long as both runs being compared use the same sweep matrix
+(same regimes populated per cell), the comparison is valid.
+
+### Broken-config floor
+
+Operating points where `output_tput_per_gpu × mean_intvty < 5.0` are excluded
+as broken/WIP. Empirically, working configs produce products of 50–10,000+
+on real GPUs; values < 5 indicate a hung backend or misconfigured run. The
+threshold is configurable.
+
+## Reporting
+
+Three artifacts per run, always co-published:
+
+1. **TIDE Score** — single scalar headline
+2. **Regime vector** — `(R1, R2, R3, R4)` geomeans (across all models)
+3. **Per-model vector** — one score per model, plus its R1–R4 breakdown
+
+Plus coverage metadata: cells used, models present, regimes populated.
+
+## Cross-snapshot improvement tracking
+
+Naively comparing `TIDE_new / TIDE_old` conflates real performance change
+with sweep matrix changes (configs added/removed, concurrency range extended,
+new models). To track actual improvement:
+
+1. Intersect coverage on `(model, framework, precision, TP, ISL/OSL, conc)`
+   — only operating points present in *both* runs count.
+2. Compute TIDE on the intersected set for both runs.
+3. Report `TIDE_new / TIDE_old` as the improvement ratio.
+4. Separately report coverage delta: cells added, cells removed, cells regressed
+   to non-functional (in old but failing in new).
+
+The headline ratio answers "did the same configs get faster?" The coverage
+delta answers "what changed about what we measure?" Both matter; conflating
+them gives misleading numbers.
+
+## Empirical validation
+
+Pressure-tested against InferenceX-app DB dumps for 2026-03-30 and
+2026-05-11 (6-week interval), 4 hardware platforms, 9 models. Findings:
+
+- Methodology runs cleanly on real data without modification beyond the
+  populated-bin handling.
+- Regime breakdown exposed a 73% R4 regression on mi355x that the headline
+  number masked (headline 0.93×, R4 alone 0.27×).
+- Coverage shifts contaminate cross-snapshot comparisons unless intersected
+  (e.g., qwen3.5 on mi355x reads as 4.3× without intersection, mostly from
+  new sweep cells rather than per-config improvement).
+- Surfaced broken configs (dsv4 atom/vllm-fp8 produced near-zero throughputs)
+  that motivated the broken-config floor.
+
+## Alternatives Considered
+
+### Pareto-frontier area integration
+
+For each `(model, ISL/OSL)` cell, compute the area under the Pareto frontier
+on the Throughput-vs-Interactivity plot, then geomean across cells.
+
+**Rejected because:** Only the envelope-defining points contribute. By
+construction this is what InferenceX already publishes ("best-point-per-cell"
+geomean was 3.2× the TIDE score on the mi355x data — because it ignores
+non-envelope points). For tracking *all* concurrency/TP behavior on a fixed
+system, every point should count.
+
+### Flat geomean over all operating points
+
+```
+TIDE_flat = geomean over all (model, cell, conc) of (T/G × intvty)
+```
+
+**Rejected because:**
+
+- Models with more swept configs dominate (gptoss120b had 15 cells, dsv4 had
+  4 — flat geomean would weight them unequally).
+- Concurrency regimes with more sample points dominate (most sweeps have more
+  points in conc 4–16 than 64–256, biasing the score toward interactive perf).
+- Empirically gave a number 2.5× higher than the hierarchical version with
+  no clear interpretation.
+
+### Separate throughput and interactivity geomeans
+
+Report two numbers: `geomean(T/G)` and `geomean(intvty)`.
+
+**Rejected because:** Loses the single-number property the design requires.
+Useful as a diagnostic alongside the headline (and is, in the per-regime
+breakdown), but not as the headline.
+
+### Weighted geomean with α ≠ β
+
+```
+S(point) = T/G^α × intvty^β    (α + β = 2)
+```
+
+**Rejected as default because:** No principled way to pick the weights
+without a stated workload SLO. Equal-weighted (α=β=1) treats Pareto-frontier
+moves as neutral, which is the right default. Workload-specific weights are
+left as a future extension if users have an SLO bias.
+
+### Arithmetic mean instead of geomean
+
+**Rejected because:** Not invariant to scaling, and a single high-throughput
+data point dominates. Standard objection — same reason SPEC, PARSEC, and
+similar composite benchmarks all use geomean.
+
+### Linear concurrency bins (1–64, 65–128, 129–256, …)
+
+**Rejected because:** Concurrency has multiplicative effects. Most of the
+interesting Pareto dynamics happen below conc=32; linear bins would put 87%
+of meaningful operating points in the first bin.
+
+### Requiring R1–R4 full coverage as a hard constraint
+
+**Rejected because:** Coverage data shows 30–97% of cells (depending on
+hardware) lack R4. Requiring full coverage would discard most data. Per-cell
+adaptive bin handling is the practical alternative.
+
+## Non-goals
+
+- **Cross-hardware absolute comparison.** TIDE is comparable across snapshots
+  on the same system. Comparing mi355x TIDE to b200 TIDE is technically valid
+  but constrained by sweep coverage differences; report it with the coverage
+  vector, never alone.
+- **Tracking power, cost, or perf/W.** Out of scope. The InferenceX dataset
+  contains the inputs; a follow-on metric could combine TIDE with power
+  telemetry.
+- **Replacing the InferenceX dashboard.** TIDE is a complementary scalar for
+  trend tracking; the dashboard's curves remain the primary diagnostic.
