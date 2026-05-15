@@ -21,7 +21,8 @@ TIDE = geomean over models of
 
 Regimes are disjoint and log-uniform: R1=[1,4], R2=[5,16], R3=[17,64], R4=[65,256].
 
-See [DESIGN.md](DESIGN.md) for the full rationale and alternatives considered.
+See [DESIGN.md](DESIGN.md) (or the typeset [DESIGN.pdf](DESIGN.pdf)) for the full
+rationale and alternatives considered.
 
 ## Quickstart
 
