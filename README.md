@@ -75,6 +75,38 @@ Per-model breakdown:
 
 Use `--phase decode` or `--phase prefill` to score just one.
 
+### Roofline normalization
+
+Pass `--roofline empirical` or `--roofline analytical` to report TIDE as a
+utilization percentage instead of a raw product:
+
+```bash
+./scripts/score_inferencex.py /tmp/ix --hardware mi355x --roofline empirical
+```
+
+```
+TIDE Decode: mi355x  (% of roofline)
+============================================================
+
+  HEADLINE: 59.0%
+
+Regime breakdown (geomean across models):
+  R1 [conc 1-4]    Interactive                      31.9%
+  R2 [conc 5-16]   Light multi-user                 60.1%
+  R3 [conc 17-64]  Moderate batch                   84.6%
+  R4 [conc 65-256] Heavy batch                      77.5%
+```
+
+- `empirical` — best-observed product per (cell, phase) as the ceiling.
+  Free, but inflates toward 100% by construction.
+- `analytical` — closed-form HBM-bound decode + FLOP-bound prefill from
+  sample hardware/model tables in `tide/roofline_specs.py`. Built-in
+  tables exist for MI355X and B200; numbers are approximate (refine
+  against your vendor specs).
+
+See [DESIGN.md](DESIGN.md#roofline-normalization-optional) for the formulas
+and tradeoffs.
+
 ### PDF report
 
 Add `--pdf <path>` to produce a multi-page report:

@@ -18,6 +18,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
 from statistics import geometric_mean
+from typing import Callable, Optional
 
 
 class Phase(str, Enum):
@@ -100,7 +101,12 @@ def regime_of(concurrency: int) -> int | None:
 
 @dataclass
 class TideResult:
-    """A scored TIDE run. headline is the single number; the rest are diagnostics."""
+    """A scored TIDE run. headline is the single number; the rest are diagnostics.
+
+    When normalized=True, headline is in (0, 1] — a fraction of the supplied
+    roofline ceiling. When normalized=False (default), headline is in the
+    raw product units `tokens²/(sec²·GPU·user)`.
+    """
 
     phase: Phase
     headline: float
@@ -109,7 +115,9 @@ class TideResult:
     per_model_regime_scores: dict[str, dict[int, float]] = field(default_factory=dict)
     cells_used: int = 0
     cells_excluded: int = 0
+    cells_missing_roofline: int = 0
     broken_floor: float = 0.0
+    normalized: bool = False
 
 
 def compute_tide(
@@ -117,6 +125,7 @@ def compute_tide(
     *,
     phase: Phase = Phase.DECODE,
     broken_floor: float = 5.0,
+    roofline: Optional[Callable[[Cell, int, Phase], Optional[float]]] = None,
 ) -> TideResult:
     """Score a set of measurements for one phase.
 
@@ -128,6 +137,11 @@ def compute_tide(
       broken_floor: exclude operating points where (product for this phase)
         is below this value. Tuned to separate working configs from broken
         / WIP runs.
+      roofline: optional callable (cell, conc, phase) -> roofline_product
+        or None. When provided, each measured product is divided by its
+        roofline before binning, producing utilization fractions. Cells
+        where the roofline is unavailable for any kept point are excluded
+        and counted under cells_missing_roofline.
 
     Raises:
       ValueError: if no measurements survive filtering.
@@ -141,9 +155,11 @@ def compute_tide(
     )
     cells_used = 0
     cells_excluded = 0
+    cells_missing_roofline = 0
 
     for cell, points in measurements.items():
-        by_regime: dict[int, list[float]] = defaultdict(list)
+        # First pass: filter by broken_floor and assign regimes.
+        kept: list[tuple[int, float]] = []   # (regime_idx, product)
         for p in points:
             prod = p.product(phase)
             if prod < broken_floor:
@@ -151,11 +167,38 @@ def compute_tide(
             r = regime_of(p.concurrency)
             if r is None:
                 continue
-            by_regime[r].append(prod)
+            kept.append((r, prod))
+            # Note: prod may be replaced below if roofline supplied.
 
-        if not by_regime:
+        if not kept:
             cells_excluded += 1
             continue
+
+        # Second pass: normalize by roofline if requested. Cell drops out
+        # entirely if any kept point lacks a roofline.
+        if roofline is not None:
+            normalized: list[tuple[int, float]] = []
+            missing = False
+            for p in points:
+                prod = p.product(phase)
+                if prod < broken_floor:
+                    continue
+                r = regime_of(p.concurrency)
+                if r is None:
+                    continue
+                ceiling = roofline(cell, p.concurrency, phase)
+                if ceiling is None or ceiling <= 0:
+                    missing = True
+                    break
+                normalized.append((r, prod / ceiling))
+            if missing:
+                cells_missing_roofline += 1
+                continue
+            kept = normalized
+
+        by_regime: dict[int, list[float]] = defaultdict(list)
+        for r, v in kept:
+            by_regime[r].append(v)
 
         cells_used += 1
         regime_geomeans = {r: geometric_mean(vs) for r, vs in by_regime.items()}
@@ -167,7 +210,9 @@ def compute_tide(
     if not cell_scores_by_model:
         raise ValueError(
             f"No cells survived broken_floor={broken_floor} for phase={phase.value}. "
-            f"All {cells_excluded} cells had every operating point below the floor."
+            f"All {cells_excluded} cells had every operating point below the floor"
+            + (f", and {cells_missing_roofline} cells lacked a roofline."
+               if cells_missing_roofline else ".")
         )
 
     per_model_scores = {m: geometric_mean(scs) for m, scs in cell_scores_by_model.items()}
@@ -195,7 +240,9 @@ def compute_tide(
         per_model_regime_scores=per_model_regime_scores,
         cells_used=cells_used,
         cells_excluded=cells_excluded,
+        cells_missing_roofline=cells_missing_roofline,
         broken_floor=broken_floor,
+        normalized=roofline is not None,
     )
 
 
@@ -203,6 +250,7 @@ def compute_tide_both(
     measurements: dict[Cell, list[OperatingPoint]],
     *,
     broken_floor: float = 5.0,
+    roofline: Optional[Callable[[Cell, int, Phase], Optional[float]]] = None,
 ) -> tuple[TideResult, TideResult]:
     """Convenience: score both phases at once.
 
@@ -210,8 +258,10 @@ def compute_tide_both(
       (decode_result, prefill_result)
     """
     return (
-        compute_tide(measurements, phase=Phase.DECODE, broken_floor=broken_floor),
-        compute_tide(measurements, phase=Phase.PREFILL, broken_floor=broken_floor),
+        compute_tide(measurements, phase=Phase.DECODE,
+                     broken_floor=broken_floor, roofline=roofline),
+        compute_tide(measurements, phase=Phase.PREFILL,
+                     broken_floor=broken_floor, roofline=roofline),
     )
 
 

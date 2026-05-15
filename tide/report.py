@@ -36,6 +36,12 @@ def _cmap_for_phase(phase: Phase) -> str:
     return "plasma" if phase is Phase.PREFILL else "viridis"
 
 
+def _fmt(value: float, normalized: bool) -> str:
+    if normalized:
+        return f"{value * 100:.1f}%"
+    return f"{value:,.0f}"
+
+
 def render_pdf(
     decode_result: TideResult | None,
     prefill_result: TideResult | None,
@@ -113,10 +119,14 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
     _header(fig, result.phase, hardware, snapshot)
 
     # Headline number, dominant element
-    fig.text(0.5, 0.72, f"{result.headline:,.0f}",
+    headline_text = _fmt(result.headline, result.normalized)
+    fig.text(0.5, 0.72, headline_text,
              fontsize=88, weight="bold", ha="center", color=_ACCENT)
     phase_text = "Decode" if result.phase is Phase.DECODE else "Prefill"
-    fig.text(0.5, 0.655, f"TIDE {phase_text} Score",
+    score_caption = f"TIDE {phase_text} Score"
+    if result.normalized:
+        score_caption += "  (% of roofline)"
+    fig.text(0.5, 0.655, score_caption,
              fontsize=14, ha="center", color="#666666")
 
     n_models = len(result.per_model_scores)
@@ -126,6 +136,8 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
     ]
     if result.cells_excluded:
         coverage_parts.append(f"{result.cells_excluded} excluded < floor {result.broken_floor:g}")
+    if result.cells_missing_roofline:
+        coverage_parts.append(f"{result.cells_missing_roofline} no roofline")
     fig.text(0.5, 0.61, "  ·  ".join(coverage_parts),
              fontsize=11, ha="center", color="#666666")
 
@@ -145,7 +157,11 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
     ax.set_xticks(x)
     full_labels = [f"{t}\n{r}" for t, r in zip(_REGIME_TITLES, _REGIME_RANGES)]
     ax.set_xticklabels(full_labels, fontsize=9)
-    ax.set_ylabel("Score (geomean across models)", fontsize=10)
+    ylabel = "Utilization" if result.normalized else "Score (geomean across models)"
+    ax.set_ylabel(ylabel, fontsize=10)
+    if result.normalized:
+        from matplotlib.ticker import FuncFormatter
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v*100:.0f}%"))
     ax.set_title("Regime breakdown", loc="left", fontsize=12, color=_ACCENT, pad=12)
     ax.grid(axis="y", alpha=0.3, linestyle="--", linewidth=0.5)
     ax.set_axisbelow(True)
@@ -158,7 +174,7 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
                     "no data", ha="center", fontsize=9, color="#999999")
             continue
         ax.annotate(
-            f"{val:,.0f}",
+            _fmt(val, result.normalized),
             xy=(bar.get_x() + bar.get_width() / 2, val),
             xytext=(0, 4),
             textcoords="offset points",
@@ -193,18 +209,25 @@ def _render_per_model(pdf: PdfPages, result: TideResult, hardware: str,
     bars = ax.barh(y, scores, color=bar_color, edgecolor="none", height=0.65)
     ax.set_yticks(y)
     ax.set_yticklabels(names, fontsize=10)
-    ax.set_xscale("log")
-    ax.set_xlabel("Score (log scale)", fontsize=10)
+    if result.normalized:
+        ax.set_xlim(0, max(max(scores), result.headline) * 1.15)
+        from matplotlib.ticker import FuncFormatter
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v*100:.0f}%"))
+        ax.set_xlabel("Utilization", fontsize=10)
+    else:
+        ax.set_xscale("log")
+        ax.set_xlabel("Score (log scale)", fontsize=10)
     ax.grid(axis="x", which="both", alpha=0.3, linestyle="--", linewidth=0.5)
     ax.set_axisbelow(True)
 
     ax.axvline(result.headline, color=_ACCENT, linestyle=":", linewidth=1, alpha=0.7)
-    ax.text(result.headline, len(names) - 0.3, f" headline\n  {result.headline:,.0f}",
+    ax.text(result.headline, len(names) - 0.3,
+            f" headline\n  {_fmt(result.headline, result.normalized)}",
             fontsize=8, color=_ACCENT, va="bottom")
 
     for bar, val in zip(bars, scores):
         ax.text(val, bar.get_y() + bar.get_height() / 2,
-                f"  {val:,.0f}",
+                f"  {_fmt(val, result.normalized)}",
                 fontsize=9, va="center", color="#333333")
 
     _footer(fig, page, total)
@@ -234,12 +257,22 @@ def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str,
             matrix[i, r] = v
 
     ax = fig.add_axes([0.22, 0.12, 0.66, 0.72])
-    with np.errstate(invalid="ignore"):
-        log_matrix = np.log10(np.where(matrix > 0, matrix, np.nan))
-    vmin = np.nanmin(log_matrix) if np.any(np.isfinite(log_matrix)) else 0
-    vmax = np.nanmax(log_matrix) if np.any(np.isfinite(log_matrix)) else 1
     cmap = _cmap_for_phase(result.phase)
-    im = ax.imshow(log_matrix, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
+    if result.normalized:
+        # Linear scale on the raw fraction in (0, 1].
+        plot_matrix = matrix
+        vmin = 0.0
+        vmax = float(np.nanmax(plot_matrix)) if np.any(np.isfinite(plot_matrix)) else 1.0
+        if vmax <= 0:
+            vmax = 1.0
+        cbar_label = "Utilization"
+    else:
+        with np.errstate(invalid="ignore"):
+            plot_matrix = np.log10(np.where(matrix > 0, matrix, np.nan))
+        vmin = np.nanmin(plot_matrix) if np.any(np.isfinite(plot_matrix)) else 0
+        vmax = np.nanmax(plot_matrix) if np.any(np.isfinite(plot_matrix)) else 1
+        cbar_label = "log₁₀(score)"
+    im = ax.imshow(plot_matrix, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
 
     ax.set_xticks(range(n_regimes))
     ax.set_xticklabels([f"R{i+1}\n{_REGIME_RANGES[i]}" for i in range(n_regimes)],
@@ -252,17 +285,22 @@ def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str,
         for j in range(n_regimes):
             v = matrix[i, j]
             if v == v:
-                lv = np.log10(v)
-                normalized = (lv - vmin) / (vmax - vmin) if vmax > vmin else 0.5
-                text_color = "white" if normalized < 0.5 else "black"
-                ax.text(j, i, f"{v:,.0f}", ha="center", va="center",
+                cell_norm_pos = plot_matrix[i, j]
+                normalized_pos = ((cell_norm_pos - vmin) / (vmax - vmin)
+                                  if vmax > vmin else 0.5)
+                text_color = "white" if normalized_pos < 0.5 else "black"
+                ax.text(j, i, _fmt(v, result.normalized),
+                        ha="center", va="center",
                         fontsize=9, color=text_color)
             else:
                 ax.text(j, i, "—", ha="center", va="center",
                         fontsize=11, color="#999999")
 
     cbar = plt.colorbar(im, ax=ax, fraction=0.04, pad=0.04)
-    cbar.set_label("log₁₀(score)", fontsize=9)
+    if result.normalized:
+        from matplotlib.ticker import FuncFormatter
+        cbar.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v*100:.0f}%"))
+    cbar.set_label(cbar_label, fontsize=9)
     cbar.ax.tick_params(labelsize=8)
 
     _footer(fig, page, total)

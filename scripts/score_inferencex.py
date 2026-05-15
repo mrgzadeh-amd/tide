@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tide.inferencex import load_inferencex_dump
+from tide.roofline import AnalyticalRoofline, EmpiricalBestRoofline, Roofline
 from tide.score import Phase, REGIME_LABELS, TideResult, compute_tide
 
 
@@ -25,24 +26,60 @@ def _guess_snapshot_label(dump_dir: Path) -> str:
     return m.group(0) if m else ""
 
 
-def _print_phase(result: TideResult, hardware: str, n_models: int, model_cell_counts: dict) -> None:
+def _build_analytical_roofline(hardware: str, measurements) -> Roofline:
+    """Pick a sample hardware/model table for the requested hardware tag."""
+    from tide import roofline_specs as specs
+    # Use the most common precision among the cells to pick FP4 vs FP8 table.
+    precisions = [cell.precision for cell in measurements]
+    fp4_count = precisions.count("fp4")
+    fp8_count = precisions.count("fp8")
+    use_fp4 = fp4_count > fp8_count
+
+    if hardware == "mi355x":
+        hw = specs.MI355X_FP4 if use_fp4 else specs.MI355X_FP8
+        models = specs.MI355X_FP4_MODELS if use_fp4 else specs.MI355X_FP8_MODELS
+    elif hardware == "b200":
+        hw = specs.B200_FP4 if use_fp4 else specs.B200_FP8
+        models = specs.MI355X_FP8_MODELS  # same model lookup works for now
+    else:
+        raise SystemExit(
+            f"No built-in analytical roofline for hardware {hardware!r}. "
+            f"Available: mi355x, b200. Add a table to tide/roofline_specs.py "
+            f"or use --roofline empirical."
+        )
+    return AnalyticalRoofline(hw, models)
+
+
+
+
+def _fmt(value: float, normalized: bool) -> str:
+    if normalized:
+        return f"{value * 100:.1f}%"
+    return f"{value:,.0f}"
+
+
+def _print_phase(result: TideResult, hardware: str, model_cell_counts: dict) -> None:
     phase_label = result.phase.value.capitalize()
+    suffix = "  (% of roofline)" if result.normalized else ""
     print()
-    print(f"TIDE {phase_label}: {hardware}")
+    print(f"TIDE {phase_label}: {hardware}{suffix}")
     print("=" * 60)
-    print(
-        f"Coverage: {result.cells_used} cells, "
-        f"{len(result.per_model_scores)} models "
-        f"(excluded {result.cells_excluded} cells below floor {result.broken_floor:g})"
-    )
+    coverage_parts = [
+        f"{result.cells_used} cells",
+        f"{len(result.per_model_scores)} models",
+        f"excluded {result.cells_excluded} cells below floor {result.broken_floor:g}",
+    ]
+    if result.cells_missing_roofline:
+        coverage_parts.append(f"{result.cells_missing_roofline} cells lacked roofline")
+    print(f"Coverage: {', '.join(coverage_parts)}")
     print()
-    print(f"  HEADLINE: {result.headline:,.0f}")
+    print(f"  HEADLINE: {_fmt(result.headline, result.normalized)}")
     print()
     print("Regime breakdown (geomean across models):")
     for i, label in enumerate(REGIME_LABELS):
         s = result.regime_scores.get(i)
         if s is not None:
-            print(f"  {label:<40} {s:>14,.0f}")
+            print(f"  {label:<40} {_fmt(s, result.normalized):>14}")
         else:
             print(f"  {label:<40} {'(no data)':>14}")
     print()
@@ -50,7 +87,7 @@ def _print_phase(result: TideResult, hardware: str, n_models: int, model_cell_co
     sorted_models = sorted(result.per_model_scores.items(), key=lambda x: -x[1])
     for m, s in sorted_models:
         cell_count = model_cell_counts.get(m, 0)
-        print(f"  {m:<14} {s:>16,.0f}  ({cell_count} cells)")
+        print(f"  {m:<14} {_fmt(s, result.normalized):>16}  ({cell_count} cells)")
 
 
 def main() -> int:
@@ -91,6 +128,15 @@ def main() -> int:
         help="Include disaggregated prefill/decode (default: colocated only)",
     )
     p.add_argument(
+        "--roofline",
+        choices=["none", "empirical", "analytical"],
+        default="none",
+        help="Normalize TIDE by a roofline ceiling. 'empirical' uses the best-observed "
+             "point per (cell, phase) as the ceiling (free, but inflates scores toward "
+             "100%% by construction). 'analytical' uses a closed-form decode/prefill "
+             "roofline from built-in hardware+model tables. Default: none (raw products).",
+    )
+    p.add_argument(
         "--pdf",
         type=Path,
         default=None,
@@ -109,16 +155,25 @@ def main() -> int:
     for cell in measurements:
         model_cell_counts[cell.model] = model_cell_counts.get(cell.model, 0) + 1
 
+    # Build roofline if requested
+    roofline_fn: Roofline | None = None
+    if args.roofline == "empirical":
+        roofline_fn = EmpiricalBestRoofline(measurements)
+    elif args.roofline == "analytical":
+        roofline_fn = _build_analytical_roofline(args.hardware, measurements)
+
     decode_result = None
     prefill_result = None
     if args.phase in ("both", "decode"):
         decode_result = compute_tide(measurements, phase=Phase.DECODE,
-                                     broken_floor=args.broken_floor)
-        _print_phase(decode_result, args.hardware, len(model_cell_counts), model_cell_counts)
+                                     broken_floor=args.broken_floor,
+                                     roofline=roofline_fn)
+        _print_phase(decode_result, args.hardware, model_cell_counts)
     if args.phase in ("both", "prefill"):
         prefill_result = compute_tide(measurements, phase=Phase.PREFILL,
-                                      broken_floor=args.broken_floor)
-        _print_phase(prefill_result, args.hardware, len(model_cell_counts), model_cell_counts)
+                                      broken_floor=args.broken_floor,
+                                      roofline=roofline_fn)
+        _print_phase(prefill_result, args.hardware, model_cell_counts)
 
     print()
 

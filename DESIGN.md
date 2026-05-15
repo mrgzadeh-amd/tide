@@ -145,6 +145,83 @@ Plus coverage metadata: cells used, models present, regimes populated. Decode
 and prefill share the same coverage (same operating points) but apply the
 broken-config floor independently, so the cell count can differ slightly.
 
+## Roofline normalization (optional)
+
+When a per-operating-point roofline is available, TIDE can be reported as a
+utilization fraction in (0, 1] — "geomean utilization across the swept
+envelope" — instead of a raw product. Mechanically:
+
+```
+U(point)          = S_phase(point) / S_roofline_phase(point)     in (0, 1]
+TIDE_pct          = same hierarchical geomean, but over U(point)
+```
+
+The aggregation is unchanged; only the per-point value is normalized.
+
+### Why bother
+
+- **Cross-hardware comparison becomes meaningful.** Comparing mi355x TIDE
+  to b200 TIDE numerically is contaminated by silicon differences in the
+  raw form; expressed as utilization both numbers describe "how much of
+  the silicon's potential is being used," which is the question that
+  matters when picking architecture for a workload.
+- **Absolute headroom is visible.** "42% utilization, 58% room to grow"
+  is more actionable than "score 7,327."
+- **Same-system trend tracking is unchanged.** For fixed rooflines,
+  `TIDE_pct_new / TIDE_pct_old = TIDE_raw_new / TIDE_raw_old`, so
+  cross-snapshot ratios are identical to the raw-product flow.
+
+### Decode roofline (HBM-bound)
+
+```
+time_per_step      = (W + C × KV_per_token × avg_position) / (TP × HBM_per_gpu)
+intvty_max         = 1 / time_per_step
+tput_per_gpu_max   = C / (TP × time_per_step)
+decode_roofline    = tput_per_gpu_max × intvty_max
+```
+
+Where `W` is total model weight bytes, `KV_per_token` is KV cache bytes per
+token, and `avg_position = ISL + OSL/2` (midpoint of generation). The
+product is non-monotonic in C: it grows linearly with C while weights
+dominate the HBM traffic, then shrinks as 1/C once KV reads dominate. The
+crossover is around `C ≈ W / (KV_per_token × avg_position)`.
+
+### Prefill roofline (FLOP-bound, fair-share)
+
+```
+tput_per_gpu_max   = peak_FLOPS_per_gpu / FLOPs_per_token
+intvty_max(C)      = TP × peak_FLOPS_per_gpu / (C × FLOPs_per_token)
+prefill_roofline   = tput_per_gpu_max × intvty_max(C)
+```
+
+The prefill intvty bound is the fair-share form — what's achievable when
+prefill compute is split across C concurrent requests. The single-isolated-
+request bound is higher by a factor of C but unreachable except at C=1, so
+fair-share is the meaningful ceiling.
+
+Both rooflines ignore tensor-parallel communication overhead and (for
+prefill) attention's O(ISL²) cost. They are conservative upper bounds —
+real implementations always sit below.
+
+### Two ways to supply rooflines
+
+**`AnalyticalRoofline(hardware, models)`** computes the formulas above from
+`HardwareSpec` (per-GPU HBM bandwidth, peak FLOPS) and `ModelSpec` (weight
+bytes, FLOPs/token, KV bytes/token). Sample tables for MI355X and B200 are
+in `tide/roofline_specs.py` with the caveat that the numbers are
+approximations meant for the worked example, not authoritative specs.
+
+**`EmpiricalBestRoofline(measurements)`** uses the best-observed product
+per `(cell, phase)` across the swept concurrencies. Free, but the ceiling
+moves with each snapshot, so it's only meaningful for within-snapshot
+analysis. For trend tracking, compute the empirical roofline once from a
+reference snapshot and reuse it.
+
+Both implement the same `Roofline` protocol —
+`(Cell, concurrency, Phase) → roofline_product | None`. Users supplying
+their own analysis (e.g., from a hardware vendor's official spec sheet)
+just write a callable.
+
 ## Cross-snapshot improvement tracking
 
 Naively comparing `TIDE_new / TIDE_old` conflates real performance change
@@ -261,10 +338,10 @@ adaptive bin handling is the practical alternative.
 
 ## Non-goals
 
-- **Cross-hardware absolute comparison.** TIDE is comparable across snapshots
-  on the same system. Comparing mi355x TIDE to b200 TIDE is technically valid
-  but constrained by sweep coverage differences; report it with the coverage
-  vector, never alone.
+- **Cross-hardware absolute comparison without rooflines.** Raw TIDE
+  numbers compare snapshots on the same system; raw mi355x vs b200 is
+  contaminated by silicon differences. With roofline normalization,
+  cross-hardware utilization fractions ARE meaningful.
 - **Tracking power, cost, or perf/W.** Out of scope. The InferenceX dataset
   contains the inputs; a follow-on metric could combine TIDE with power
   telemetry.
