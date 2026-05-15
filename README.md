@@ -25,6 +25,27 @@ R2=[5,16], R3=[17,64], R4=[65,256].
 See [DESIGN.md](DESIGN.md) (or the typeset [DESIGN.pdf](DESIGN.pdf)) for the full
 rationale and alternatives considered.
 
+## Tracking releases over time
+
+`tide.score` answers *"how fast is this system?"*. To answer *"did this
+release improve over a baseline, honestly?"* without rewarding low-
+interactivity hill-climbing, use `tide.uplift`:
+
+```python
+from tide.uplift import compute_uplift
+
+res = compute_uplift(baseline_measurements, candidate_measurements)
+print(f"Uplift {res.headline_uplift_pct:+.2f}%   "
+      f"(worst cell {res.worst_cell_score:.2f}, "
+      f"{res.n_slots_regressed} of {res.n_slots_total} slots regressed)")
+```
+
+The rollup is a production-weighted, capped geomean of per-slot ratios
+(default cap `[0.5, 2.0]`, default weights `R1=1.6%`, `R2=4.7%`,
+`R3=18.8%`, `R4=75%`, split 50/50 between PREFILL and DECODE). See
+[DESIGN_UPLIFT.md](DESIGN_UPLIFT.md) for the full rationale and worked
+numerical examples. CLI: `scripts/uplift_inferencex.py`.
+
 ## Quickstart
 
 Score a recent InferenceX snapshot on MI355x:

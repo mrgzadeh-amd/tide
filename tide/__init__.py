@@ -19,10 +19,28 @@ from .score import (
     intersect_measurements,
     regime_of,
 )
+from .uplift import (
+    CONCURRENCY_SPANS,
+    DEFAULT_CAP_HI,
+    DEFAULT_CAP_LO,
+    DEFAULT_PHASE_SPLIT,
+    DEFAULT_REGIME_WEIGHT,
+    DEFAULT_REGRESSION_THRESHOLD,
+    UpliftResult,
+    compute_uplift,
+    compute_uplift_phase,
+    default_slot_weights,
+)
 
 __all__ = [
     "AnalyticalRoofline",
     "Cell",
+    "CONCURRENCY_SPANS",
+    "DEFAULT_CAP_HI",
+    "DEFAULT_CAP_LO",
+    "DEFAULT_PHASE_SPLIT",
+    "DEFAULT_REGIME_WEIGHT",
+    "DEFAULT_REGRESSION_THRESHOLD",
     "EmpiricalBestRoofline",
     "HardwareSpec",
     "ModelSpec",
@@ -32,8 +50,12 @@ __all__ = [
     "REGIME_LABELS",
     "Roofline",
     "TideResult",
+    "UpliftResult",
     "compute_tide",
     "compute_tide_both",
+    "compute_uplift",
+    "compute_uplift_phase",
+    "default_slot_weights",
     "intersect_measurements",
     "regime_of",
 ]
