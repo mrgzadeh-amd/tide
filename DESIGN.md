@@ -21,31 +21,56 @@ TIDE addresses both: every operating point contributes, and the result is one
 scalar per system, plus a 4-element diagnostic vector that exposes which
 concurrency regime moved.
 
+## Two phases, reported separately
+
+LLM inference has two performance phases with different bottlenecks:
+
+- **Decode** — steady-state output token generation. The user-perceived rate
+  is `1/TPOT`. Dominates user experience for long generations.
+- **Prefill** — first-token / context processing. The user-perceived rate is
+  `ISL/TTFT` (input tokens consumed per second). Dominates short prompts,
+  RAG, and any workload where time-to-first-token matters.
+
+TIDE reports two parallel headline numbers, one per phase. A change can move
+one without moving the other; the two-number report makes that visible. We
+deliberately do not combine them into a single scalar — the right weighting
+is workload-specific (chat vs. RAG vs. agentic tools have different prefill
+sensitivity) and we don't impose a default.
+
 ## Inputs
 
 For each operating point `(model, framework, precision, TP, ISL/OSL, concurrency)`:
 
+**Decode metrics:**
 - `output_tput_per_gpu` — output tokens / sec / GPU (Y axis on InferenceX plots)
 - `mean_intvty` — output tokens / sec / user, i.e. `1/TPOT` (X axis on InferenceX plots)
 
-These map directly to the InferenceX `metrics` schema.
+**Prefill metrics:**
+- `input_tput_per_gpu` — input tokens / sec / GPU
+- `mean_ttft` — seconds to first token. The TIDE loader converts this to
+  `prefill_interactivity = ISL / TTFT`, giving input tokens per second per user.
+
+All four map directly to the InferenceX `metrics` schema. Points missing
+prefill data (older runs, certain scenarios) are excluded from prefill
+scoring by the broken-config floor but still contribute to decode.
 
 ## Score formula
 
 ### Per-point score
 
 ```
-S(point) = output_tput_per_gpu × mean_intvty
+S_decode(point)  = output_tput_per_gpu × (1 / TPOT)
+S_prefill(point) = input_tput_per_gpu × (ISL / TTFT)
 ```
 
-Geometrically, this is the area of the rectangle from origin to the operating
-point on the Throughput-vs-Interactivity plot. Both axes are
+Both products have units of `tokens² / (sec² × GPU × user)`. Geometrically,
+each is the area of the rectangle from origin to the operating point on the
+relevant phase's Throughput-vs-Interactivity plot. Both axes are
 "more is better," and the product penalizes operating points that win on one
 axis only by collapsing on the other.
 
-Units: `tokens² / (sec² × GPU × user)`. The absolute units don't matter for
-relative comparison — what matters is that both factors increase together
-for a real improvement.
+The absolute units don't matter for relative comparison — what matters is
+that both factors increase together for a real improvement.
 
 ### Regime bins
 
@@ -66,11 +91,13 @@ Four disjoint log-uniform bins matching the power-of-2 sweep
 
 ### Hierarchical geomean
 
+The same hierarchy is applied independently for each phase:
+
 ```
-S_regime(cell, r)  = geomean over concurrency points in regime r of S(point)
+S_regime(cell, r)  = geomean over concurrency points in regime r of S_phase(point)
 S_cell(cell)       = geomean over POPULATED regimes (not all four required)
 S_model(m)         = geomean over cells (framework, precision, TP, ISL/OSL) of S_cell
-TIDE               = geomean over models of S_model
+TIDE_phase         = geomean over models of S_model
 ```
 
 Where a `cell` is the tuple `(model, framework, precision, TP, ISL/OSL)` —
@@ -108,13 +135,15 @@ threshold is configurable.
 
 ## Reporting
 
-Three artifacts per run, always co-published:
+For each phase (decode and prefill), three artifacts are co-published:
 
 1. **TIDE Score** — single scalar headline
 2. **Regime vector** — `(R1, R2, R3, R4)` geomeans (across all models)
 3. **Per-model vector** — one score per model, plus its R1–R4 breakdown
 
-Plus coverage metadata: cells used, models present, regimes populated.
+Plus coverage metadata: cells used, models present, regimes populated. Decode
+and prefill share the same coverage (same operating points) but apply the
+broken-config floor independently, so the cell count can differ slightly.
 
 ## Cross-snapshot improvement tracking
 
@@ -147,6 +176,11 @@ Pressure-tested against InferenceX-app DB dumps for 2026-03-30 and
   new sweep cells rather than per-config improvement).
 - Surfaced broken configs (dsv4 atom/vllm-fp8 produced near-zero throughputs)
   that motivated the broken-config floor.
+- Two-phase reporting surfaced phase-specific tradeoffs invisible in
+  decode-only: on the same intersected mi355x coverage, qwen3.5 decode
+  improved 2.07× while its prefill regressed 0.85× — a workload-specific
+  tradeoff (likely larger decode batches at the cost of prefill latency)
+  that would be hidden by any combined-headline scheme.
 
 ## Alternatives Considered
 
@@ -178,11 +212,23 @@ TIDE_flat = geomean over all (model, cell, conc) of (T/G × intvty)
 
 ### Separate throughput and interactivity geomeans
 
-Report two numbers: `geomean(T/G)` and `geomean(intvty)`.
+Report two numbers per phase: `geomean(T/G)` and `geomean(intvty)`.
 
-**Rejected because:** Loses the single-number property the design requires.
-Useful as a diagnostic alongside the headline (and is, in the per-regime
-breakdown), but not as the headline.
+**Rejected because:** Loses the single-number-per-phase property the design
+requires. Useful as a diagnostic alongside the headline (and is, in the
+per-regime breakdown), but not as the headline.
+
+### Single combined headline mixing decode and prefill
+
+Some weighted combination like `TIDE = TIDE_decode^α × TIDE_prefill^β` to
+get one scalar.
+
+**Rejected because:** The right weighting is workload-specific. Chat with
+short prompts is prefill-dominated; long-context summarization is
+decode-dominated; agentic tool calls split roughly evenly. Any default
+choice biases the headline against one regime of workloads. Two separate
+numbers is the honest answer; consumers who want a combined view should
+weight the phases explicitly with their workload mix in mind.
 
 ### Weighted geomean with α ≠ β
 

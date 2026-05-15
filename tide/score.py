@@ -1,14 +1,39 @@
 """Core TIDE scoring algorithm.
 
-Data-source-agnostic. The InferenceX loader and any other loader produce
+Data-source-agnostic. The InferenceX loader (and any other loader) produces
 `dict[Cell, list[OperatingPoint]]`, which `compute_tide()` consumes.
+
+Two phases are tracked separately:
+  Phase.DECODE  — score = output_tput_per_gpu × decode_interactivity (= 1/TPOT)
+  Phase.PREFILL — score = input_tput_per_gpu × prefill_interactivity (= ISL/TTFT)
+
+Both products have units of tokens²/(sec²·GPU·user). They are reported as
+separate TIDE numbers — combining them into a single scalar would require
+a workload-specific weighting we don't impose by default.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from enum import Enum
 from statistics import geometric_mean
+
+
+class Phase(str, Enum):
+    """Inference phase being scored.
+
+    DECODE: steady-state output token generation. The product is
+      output_tput_per_gpu × (1/TPOT). This is what dominates user-perceived
+      latency for long generations.
+
+    PREFILL: first-token / context-processing phase. The product is
+      input_tput_per_gpu × (ISL/TTFT). This dominates user-perceived latency
+      for short prompts or RAG-style workloads with large context.
+    """
+
+    DECODE = "decode"
+    PREFILL = "prefill"
 
 
 @dataclass(frozen=True)
@@ -25,15 +50,27 @@ class Cell:
 
 @dataclass(frozen=True)
 class OperatingPoint:
-    """A single (concurrency, throughput, interactivity) measurement."""
+    """A single (concurrency, decode-metrics, prefill-metrics) measurement.
+
+    All four metric fields are required — both phases must be present so that
+    `compute_tide(..., phase=PREFILL)` produces meaningful output. The
+    InferenceX loader fills both from the row's metrics blob.
+
+    Interactivity is the user-perceived rate in tokens/sec/user:
+      decode_interactivity  = 1 / TPOT
+      prefill_interactivity = ISL / TTFT  (prefill rate experienced by the user)
+    """
 
     concurrency: int
-    throughput_per_gpu: float
-    interactivity: float
+    decode_throughput_per_gpu: float       # output tokens/sec/GPU
+    decode_interactivity: float            # = 1/TPOT
+    prefill_throughput_per_gpu: float      # input tokens/sec/GPU
+    prefill_interactivity: float           # = ISL/TTFT
 
-    @property
-    def product(self) -> float:
-        return self.throughput_per_gpu * self.interactivity
+    def product(self, phase: Phase) -> float:
+        if phase is Phase.DECODE:
+            return self.decode_throughput_per_gpu * self.decode_interactivity
+        return self.prefill_throughput_per_gpu * self.prefill_interactivity
 
 
 # Disjoint log-uniform bins matching the power-of-2 sweep (step_size=2 in
@@ -65,6 +102,7 @@ def regime_of(concurrency: int) -> int | None:
 class TideResult:
     """A scored TIDE run. headline is the single number; the rest are diagnostics."""
 
+    phase: Phase
     headline: float
     regime_scores: dict[int, float]
     per_model_scores: dict[str, float]
@@ -77,21 +115,22 @@ class TideResult:
 def compute_tide(
     measurements: dict[Cell, list[OperatingPoint]],
     *,
+    phase: Phase = Phase.DECODE,
     broken_floor: float = 5.0,
 ) -> TideResult:
-    """Score a set of measurements.
+    """Score a set of measurements for one phase.
 
     Args:
-      measurements: cell -> list of operating points. The same cell appearing
-        multiple times must already be deduplicated by the caller (the loader
-        is responsible for "keep latest" semantics).
-      broken_floor: exclude operating points where T/G × intvty < this value.
-        Empirically separates working configs (50-10000+) from broken/WIP
-        runs (< 5).
+      measurements: cell -> list of operating points. The caller is
+        responsible for deduplicating multi-measurement (cell, conc) pairs
+        before calling this (the loader does "keep latest by date").
+      phase: which phase to score. Defaults to DECODE.
+      broken_floor: exclude operating points where (product for this phase)
+        is below this value. Tuned to separate working configs from broken
+        / WIP runs.
 
     Raises:
-      ValueError: if no measurements survive filtering. This is fail-fast — a
-        run that produces nothing is broken, not a 0.0 score.
+      ValueError: if no measurements survive filtering.
     """
     if not measurements:
         raise ValueError("compute_tide called with empty measurements")
@@ -106,7 +145,7 @@ def compute_tide(
     for cell, points in measurements.items():
         by_regime: dict[int, list[float]] = defaultdict(list)
         for p in points:
-            prod = p.product
+            prod = p.product(phase)
             if prod < broken_floor:
                 continue
             r = regime_of(p.concurrency)
@@ -127,7 +166,7 @@ def compute_tide(
 
     if not cell_scores_by_model:
         raise ValueError(
-            f"No cells survived broken_floor={broken_floor}. "
+            f"No cells survived broken_floor={broken_floor} for phase={phase.value}. "
             f"All {cells_excluded} cells had every operating point below the floor."
         )
 
@@ -149,6 +188,7 @@ def compute_tide(
             regime_scores[r] = geometric_mean(model_scores_for_r)
 
     return TideResult(
+        phase=phase,
         headline=headline,
         regime_scores=regime_scores,
         per_model_scores=per_model_scores,
@@ -156,6 +196,22 @@ def compute_tide(
         cells_used=cells_used,
         cells_excluded=cells_excluded,
         broken_floor=broken_floor,
+    )
+
+
+def compute_tide_both(
+    measurements: dict[Cell, list[OperatingPoint]],
+    *,
+    broken_floor: float = 5.0,
+) -> tuple[TideResult, TideResult]:
+    """Convenience: score both phases at once.
+
+    Returns:
+      (decode_result, prefill_result)
+    """
+    return (
+        compute_tide(measurements, phase=Phase.DECODE, broken_floor=broken_floor),
+        compute_tide(measurements, phase=Phase.PREFILL, broken_floor=broken_floor),
     )
 
 

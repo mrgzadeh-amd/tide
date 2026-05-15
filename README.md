@@ -11,15 +11,16 @@ show up. A 4-element regime vector (interactive / light-multi / moderate-batch
 
 ## Score in one line
 
+Two parallel scores per system, one per phase:
+
 ```
-TIDE = geomean over models of
-       geomean over (framework, precision, TP, ISL/OSL) cells of
-       geomean over populated concurrency regimes R1..R4 of
-       geomean over concurrency points in regime of
-       (output_tput_per_gpu × mean_intvty)
+TIDE_decode  = geomean(... × ... × (output_tput_per_gpu × 1/TPOT)   )
+TIDE_prefill = geomean(... × ... × (input_tput_per_gpu  × ISL/TTFT) )
 ```
 
-Regimes are disjoint and log-uniform: R1=[1,4], R2=[5,16], R3=[17,64], R4=[65,256].
+Both apply the same hierarchical geomean: per concurrency regime → per cell →
+per model → headline. Regimes are disjoint and log-uniform: R1=[1,4],
+R2=[5,16], R3=[17,64], R4=[65,256].
 
 See [DESIGN.md](DESIGN.md) (or the typeset [DESIGN.pdf](DESIGN.pdf)) for the full
 rationale and alternatives considered.
@@ -36,12 +37,12 @@ Score a recent InferenceX snapshot on MI355x:
 ./scripts/score_inferencex.py /tmp/ix-2026-05-11 --hardware mi355x
 ```
 
-Output:
+Output (both phases printed by default):
 
 ```
-TIDE Score: mi355x
+TIDE Decode: mi355x
 ============================================================
-Coverage: 134 cells, 9 models (excluded 0 cells below floor)
+Coverage: 134 cells, 9 models (excluded 3 cells below floor 5)
 
   HEADLINE: 7,327
 
@@ -53,9 +54,26 @@ Regime breakdown (geomean across models):
 
 Per-model breakdown:
   gptoss120b           132,432  (15 cells)
-  minimaxm2.5           23,031  (29 cells)
+  ...
+
+TIDE Prefill: mi355x
+============================================================
+Coverage: 137 cells, 9 models (excluded 0 cells below floor 5)
+
+  HEADLINE: 991,228
+
+Regime breakdown (geomean across models):
+  R1 [conc 1-4]    Interactive                 710,965
+  R2 [conc 5-16]   Light multi-user          1,376,954
+  R3 [conc 17-64]  Moderate batch            1,760,795
+  R4 [conc 65-256] Heavy batch               1,842,960
+
+Per-model breakdown:
+  gptoss120b        10,149,758  (15 cells)
   ...
 ```
+
+Use `--phase decode` or `--phase prefill` to score just one.
 
 ### PDF report
 
@@ -65,13 +83,15 @@ Add `--pdf <path>` to produce a multi-page report:
 ./scripts/score_inferencex.py /tmp/ix-2026-05-11 --hardware mi355x --pdf tide-mi355x.pdf
 ```
 
-Three pages:
+Three pages per phase (six total by default; phase-specific bar colors):
+
 1. Overview — headline number + regime bar chart
 2. Per-model breakdown — log-scale bar chart with headline reference line
 3. Per-model × regime heatmap — diagnostic detail, empty cells show where sweep
    didn't cover the regime
 
-Requires `matplotlib` (the only optional dependency).
+`--phase decode` or `--phase prefill` produces a 3-page single-phase report.
+Requires `matplotlib`.
 
 ## Comparing two snapshots
 
@@ -92,25 +112,29 @@ The scoring core (`tide/score.py`) is data-source-agnostic. Any loader that
 produces `dict[Cell, list[OperatingPoint]]` can be scored:
 
 ```python
-from tide import Cell, OperatingPoint, compute_tide
+from tide import Cell, OperatingPoint, compute_tide_both
 
 measurements = {
     Cell(model="llama70b", framework="vllm", precision="fp8",
          tensor_parallel=4, isl=1024, osl=1024): [
-        OperatingPoint(concurrency=4, throughput_per_gpu=120.0, interactivity=18.5),
-        OperatingPoint(concurrency=8, throughput_per_gpu=210.0, interactivity=15.2),
+        OperatingPoint(
+            concurrency=4,
+            decode_throughput_per_gpu=120.0,    # output tokens/sec/GPU
+            decode_interactivity=18.5,          # = 1/TPOT
+            prefill_throughput_per_gpu=3500.0,  # input tokens/sec/GPU
+            prefill_interactivity=8200.0,       # = ISL/TTFT
+        ),
         # ...
     ],
     # ...
 }
 
-result = compute_tide(measurements)
-print(f"TIDE = {result.headline:,.0f}")
-print(f"Regime R1-R4: {[result.regime_scores.get(i) for i in range(4)]}")
+decode, prefill = compute_tide_both(measurements)
+print(f"TIDE Decode  = {decode.headline:,.0f}")
+print(f"TIDE Prefill = {prefill.headline:,.0f}")
 ```
 
-`OperatingPoint.throughput_per_gpu` is in output tokens/sec/GPU.
-`OperatingPoint.interactivity` is `1/TPOT`, i.e. output tokens/sec/user.
+Use `compute_tide(measurements, phase=Phase.DECODE)` if you only need one phase.
 
 ## Repo layout
 

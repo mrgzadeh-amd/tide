@@ -64,7 +64,8 @@ def load_inferencex_dump(
 
     rows = json.loads(results_path.read_text())
 
-    latest: dict[tuple[Cell, int], tuple[str, float, float]] = {}
+    # Per-row stored values: (date, decode_tput, decode_intvty, prefill_tput, prefill_intvty)
+    latest: dict[tuple[Cell, int], tuple[str, float, float, float, float]] = {}
     for r in rows:
         if r.get("error"):
             continue
@@ -81,23 +82,37 @@ def load_inferencex_dump(
         if not include_disagg and cfg["disagg"]:
             continue
 
-        tput = metrics.get("output_tput_per_gpu")
-        intvty = metrics.get("mean_intvty")
-        if not tput or not intvty or tput <= 0 or intvty <= 0:
+        decode_tput = metrics.get("output_tput_per_gpu")
+        decode_intvty = metrics.get("mean_intvty")
+        prefill_tput = metrics.get("input_tput_per_gpu")
+        ttft = metrics.get("mean_ttft")
+        isl = r["isl"]
+
+        if not decode_tput or not decode_intvty or decode_tput <= 0 or decode_intvty <= 0:
             continue
+        # Prefill is optional — older rows or non-standard scenarios may lack
+        # it. Encode "no prefill data" as zeros; the broken_floor will exclude
+        # them from prefill scoring without affecting decode.
+        if prefill_tput and prefill_tput > 0 and ttft and ttft > 0 and isl > 0:
+            prefill_intvty = isl / ttft
+            prefill_tput_val = float(prefill_tput)
+        else:
+            prefill_intvty = 0.0
+            prefill_tput_val = 0.0
 
         cell = Cell(
             model=cfg["model"],
             framework=cfg["framework"],
             precision=cfg["precision"],
             tensor_parallel=cfg["decode_tp"],
-            isl=r["isl"],
+            isl=isl,
             osl=r["osl"],
         )
         key = (cell, r["conc"])
         prev = latest.get(key)
         if prev is None or r["date"] > prev[0]:
-            latest[key] = (r["date"], tput, intvty)
+            latest[key] = (r["date"], decode_tput, decode_intvty,
+                           prefill_tput_val, prefill_intvty)
 
     if not latest:
         raise ValueError(
@@ -106,12 +121,14 @@ def load_inferencex_dump(
         )
 
     measurements: dict[Cell, list[OperatingPoint]] = defaultdict(list)
-    for (cell, conc), (_, tput, intvty) in latest.items():
+    for (cell, conc), (_, d_tput, d_intvty, p_tput, p_intvty) in latest.items():
         measurements[cell].append(
             OperatingPoint(
                 concurrency=conc,
-                throughput_per_gpu=tput,
-                interactivity=intvty,
+                decode_throughput_per_gpu=d_tput,
+                decode_interactivity=d_intvty,
+                prefill_throughput_per_gpu=p_tput,
+                prefill_interactivity=p_intvty,
             )
         )
     return dict(measurements)

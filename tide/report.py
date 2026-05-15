@@ -1,9 +1,12 @@
-"""PDF report renderer for a TideResult.
+"""PDF report renderer for TIDE results.
 
-Three pages:
+For each phase (decode and/or prefill) the report has three pages:
   1. Overview — headline number + regime bar chart
   2. Per-model breakdown — horizontal bar chart, log scale
   3. Per-model x regime heatmap — diagnostic detail
+
+If both phases are passed, the report is 6 pages with phase labels in each
+page header.
 """
 
 from __future__ import annotations
@@ -14,30 +17,45 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 
-from .score import REGIMES, TideResult
+from .score import REGIMES, Phase, TideResult
 
 
 _REGIME_TITLES = ["R1\nInteractive", "R2\nLight multi", "R3\nMod batch", "R4\nHeavy batch"]
 _REGIME_RANGES = [f"conc {lo}-{hi}" for lo, hi in REGIMES]
-_BAR_COLOR = "#3a6ea5"
+_BAR_COLOR_DECODE = "#3a6ea5"
+_BAR_COLOR_PREFILL = "#a55a3a"
 _ACCENT = "#1a3a5c"
 
 
+def _bar_color(phase: Phase) -> str:
+    return _BAR_COLOR_PREFILL if phase is Phase.PREFILL else _BAR_COLOR_DECODE
+
+
+def _cmap_for_phase(phase: Phase) -> str:
+    # viridis for decode, plasma for prefill — visually distinct
+    return "plasma" if phase is Phase.PREFILL else "viridis"
+
+
 def render_pdf(
-    result: TideResult,
+    decode_result: TideResult | None,
+    prefill_result: TideResult | None,
     output: Path | str,
     *,
     hardware: str,
     snapshot_label: str = "",
 ) -> None:
-    """Render a 3-page TIDE report to PDF.
+    """Render a TIDE report. Pass one or both phase results.
 
     Args:
-      result: scored output from compute_tide().
+      decode_result: scored output for Phase.DECODE, or None to skip.
+      prefill_result: scored output for Phase.PREFILL, or None to skip.
       output: destination .pdf path.
       hardware: hardware tag for the header (e.g. "MI355X").
       snapshot_label: optional caption shown under the hardware (e.g. a date).
     """
+    if decode_result is None and prefill_result is None:
+        raise ValueError("At least one of decode_result or prefill_result must be provided")
+
     output = Path(output)
     plt.rcParams.update({
         "font.family": "sans-serif",
@@ -49,26 +67,36 @@ def render_pdf(
         "ytick.color": "#333333",
     })
 
+    # Pages per phase + total page count for footers
+    phase_results = [r for r in (decode_result, prefill_result) if r is not None]
+    total_pages = 3 * len(phase_results)
+
     with PdfPages(output) as pdf:
-        _render_overview(pdf, result, hardware, snapshot_label)
-        _render_per_model(pdf, result, hardware)
-        _render_heatmap(pdf, result, hardware)
+        page_no = 0
+        for result in phase_results:
+            page_no += 1
+            _render_overview(pdf, result, hardware, snapshot_label, page_no, total_pages)
+            page_no += 1
+            _render_per_model(pdf, result, hardware, page_no, total_pages)
+            page_no += 1
+            _render_heatmap(pdf, result, hardware, page_no, total_pages)
 
         info = pdf.infodict()
-        info["Title"] = f"TIDE Report — {hardware}"
+        phases = " + ".join(r.phase.value for r in phase_results)
+        info["Title"] = f"TIDE Report — {hardware} ({phases})"
         info["Subject"] = "LLM inference performance score"
         info["Creator"] = "TIDE benchmark"
 
 
-def _header(fig, hardware: str, snapshot_label: str) -> None:
+def _header(fig, phase: Phase, hardware: str, snapshot_label: str) -> None:
     fig.text(0.06, 0.955, "TIDE", fontsize=18, weight="bold", color=_ACCENT)
-    fig.text(0.06, 0.935, "Throughput × Interactivity Density Envelope",
+    phase_text = "Decode" if phase is Phase.DECODE else "Prefill"
+    fig.text(0.06, 0.935, f"{phase_text}  ·  Throughput × Interactivity Density Envelope",
              fontsize=9, color="#666666")
     fig.text(0.94, 0.955, hardware.upper(), fontsize=14, weight="bold",
              ha="right", color=_ACCENT)
     if snapshot_label:
         fig.text(0.94, 0.935, snapshot_label, fontsize=9, ha="right", color="#666666")
-    # Underline
     fig.add_artist(plt.Line2D([0.06, 0.94], [0.918, 0.918], color="#cccccc", linewidth=0.5))
 
 
@@ -79,16 +107,18 @@ def _footer(fig, page: int, total: int) -> None:
              fontsize=8, color="#999999")
 
 
-def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot: str) -> None:
+def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot: str,
+                     page: int, total: int) -> None:
     fig = plt.figure(figsize=(8.5, 11))
-    _header(fig, hardware, snapshot)
+    _header(fig, result.phase, hardware, snapshot)
 
     # Headline number, dominant element
     fig.text(0.5, 0.72, f"{result.headline:,.0f}",
              fontsize=88, weight="bold", ha="center", color=_ACCENT)
-    fig.text(0.5, 0.655, "TIDE Score", fontsize=14, ha="center", color="#666666")
+    phase_text = "Decode" if result.phase is Phase.DECODE else "Prefill"
+    fig.text(0.5, 0.655, f"TIDE {phase_text} Score",
+             fontsize=14, ha="center", color="#666666")
 
-    # Coverage line
     n_models = len(result.per_model_scores)
     coverage_parts = [
         f"{result.cells_used} cells",
@@ -102,12 +132,13 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
     # Regime bar chart
     ax = fig.add_axes([0.12, 0.13, 0.76, 0.38])
     values = [result.regime_scores.get(i, np.nan) for i in range(4)]
-    has_data = [v == v for v in values]  # NaN check via self-comparison
+    has_data = [v == v for v in values]
     x = np.arange(4)
+    bar_color = _bar_color(result.phase)
     bars = ax.bar(
         x,
         [v if h else 0 for v, h in zip(values, has_data)],
-        color=[_BAR_COLOR if h else "#dddddd" for h in has_data],
+        color=[bar_color if h else "#dddddd" for h in has_data],
         edgecolor="none",
         width=0.65,
     )
@@ -119,10 +150,11 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
     ax.grid(axis="y", alpha=0.3, linestyle="--", linewidth=0.5)
     ax.set_axisbelow(True)
 
-    # Annotate each bar
     for bar, val, h in zip(bars, values, has_data):
         if not h:
-            ax.text(bar.get_x() + bar.get_width() / 2, 0.02 * max(v for v in values if v == v),
+            populated = [v for v in values if v == v]
+            ax.text(bar.get_x() + bar.get_width() / 2,
+                    0.02 * (max(populated) if populated else 1),
                     "no data", ha="center", fontsize=9, color="#999999")
             continue
         ax.annotate(
@@ -135,16 +167,18 @@ def _render_overview(pdf: PdfPages, result: TideResult, hardware: str, snapshot:
             color="#333333",
         )
 
-    _footer(fig, 1, 3)
+    _footer(fig, page, total)
     pdf.savefig(fig)
     plt.close(fig)
 
 
-def _render_per_model(pdf: PdfPages, result: TideResult, hardware: str) -> None:
+def _render_per_model(pdf: PdfPages, result: TideResult, hardware: str,
+                      page: int, total: int) -> None:
     fig = plt.figure(figsize=(8.5, 11))
-    _header(fig, hardware, "")
+    _header(fig, result.phase, hardware, "")
 
-    fig.text(0.06, 0.88, "Per-model breakdown",
+    phase_text = "Decode" if result.phase is Phase.DECODE else "Prefill"
+    fig.text(0.06, 0.88, f"Per-model breakdown — {phase_text}",
              fontsize=14, weight="bold", color=_ACCENT)
     fig.text(0.06, 0.86, "Cell-geomean score per model. Log scale (models span orders of magnitude).",
              fontsize=9, color="#666666")
@@ -153,15 +187,10 @@ def _render_per_model(pdf: PdfPages, result: TideResult, hardware: str) -> None:
     names = [m for m, _ in models_sorted]
     scores = [s for _, s in models_sorted]
 
-    # Cell counts per model
-    cell_counts = {
-        m: sum(1 for c, r in result.per_model_regime_scores.get(m, {}).items())
-        for m in names
-    }
-
     ax = fig.add_axes([0.22, 0.12, 0.66, 0.72])
     y = np.arange(len(names))
-    bars = ax.barh(y, scores, color=_BAR_COLOR, edgecolor="none", height=0.65)
+    bar_color = _bar_color(result.phase)
+    bars = ax.barh(y, scores, color=bar_color, edgecolor="none", height=0.65)
     ax.set_yticks(y)
     ax.set_yticklabels(names, fontsize=10)
     ax.set_xscale("log")
@@ -169,38 +198,33 @@ def _render_per_model(pdf: PdfPages, result: TideResult, hardware: str) -> None:
     ax.grid(axis="x", which="both", alpha=0.3, linestyle="--", linewidth=0.5)
     ax.set_axisbelow(True)
 
-    # Headline reference line
     ax.axvline(result.headline, color=_ACCENT, linestyle=":", linewidth=1, alpha=0.7)
     ax.text(result.headline, len(names) - 0.3, f" headline\n  {result.headline:,.0f}",
             fontsize=8, color=_ACCENT, va="bottom")
 
-    # Annotate each bar with the score and regime count
-    for bar, val, name in zip(bars, scores, names):
-        regime_count = len(result.per_model_regime_scores.get(name, {}))
-        regime_str = f"R{regime_count}" if regime_count else "—"
+    for bar, val in zip(bars, scores):
         ax.text(val, bar.get_y() + bar.get_height() / 2,
                 f"  {val:,.0f}",
                 fontsize=9, va="center", color="#333333")
 
-    _footer(fig, 2, 3)
+    _footer(fig, page, total)
     pdf.savefig(fig)
     plt.close(fig)
 
 
-def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str) -> None:
+def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str,
+                    page: int, total: int) -> None:
     fig = plt.figure(figsize=(8.5, 11))
-    _header(fig, hardware, "")
+    _header(fig, result.phase, hardware, "")
 
-    fig.text(0.06, 0.88, "Per-model × Regime detail",
+    phase_text = "Decode" if result.phase is Phase.DECODE else "Prefill"
+    fig.text(0.06, 0.88, f"Per-model × Regime detail — {phase_text}",
              fontsize=14, weight="bold", color=_ACCENT)
     fig.text(0.06, 0.86,
              "Score at each (model, regime) cell. Empty cells = sweep didn't cover that regime.",
              fontsize=9, color="#666666")
 
-    # Build matrix: rows = models (sorted by overall score desc), cols = R1..R4
-    models_sorted = sorted(
-        result.per_model_scores.items(), key=lambda kv: -kv[1]
-    )
+    models_sorted = sorted(result.per_model_scores.items(), key=lambda kv: -kv[1])
     n_models = len(models_sorted)
     n_regimes = len(REGIMES)
     matrix = np.full((n_models, n_regimes), np.nan)
@@ -210,14 +234,12 @@ def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str) -> None:
             matrix[i, r] = v
 
     ax = fig.add_axes([0.22, 0.12, 0.66, 0.72])
-
-    # Log color scale (clip to positive)
     with np.errstate(invalid="ignore"):
         log_matrix = np.log10(np.where(matrix > 0, matrix, np.nan))
     vmin = np.nanmin(log_matrix) if np.any(np.isfinite(log_matrix)) else 0
     vmax = np.nanmax(log_matrix) if np.any(np.isfinite(log_matrix)) else 1
-    im = ax.imshow(log_matrix, aspect="auto", cmap="viridis",
-                   vmin=vmin, vmax=vmax)
+    cmap = _cmap_for_phase(result.phase)
+    im = ax.imshow(log_matrix, aspect="auto", cmap=cmap, vmin=vmin, vmax=vmax)
 
     ax.set_xticks(range(n_regimes))
     ax.set_xticklabels([f"R{i+1}\n{_REGIME_RANGES[i]}" for i in range(n_regimes)],
@@ -226,12 +248,10 @@ def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str) -> None:
     ax.set_yticklabels([m for m, _ in models_sorted], fontsize=10)
     ax.set_xlabel("Concurrency regime", fontsize=10)
 
-    # Cell annotations
     for i in range(n_models):
         for j in range(n_regimes):
             v = matrix[i, j]
-            if v == v:  # not NaN
-                # Pick text color based on log value relative to range
+            if v == v:
                 lv = np.log10(v)
                 normalized = (lv - vmin) / (vmax - vmin) if vmax > vmin else 0.5
                 text_color = "white" if normalized < 0.5 else "black"
@@ -241,11 +261,10 @@ def _render_heatmap(pdf: PdfPages, result: TideResult, hardware: str) -> None:
                 ax.text(j, i, "—", ha="center", va="center",
                         fontsize=11, color="#999999")
 
-    # Colorbar
     cbar = plt.colorbar(im, ax=ax, fraction=0.04, pad=0.04)
     cbar.set_label("log₁₀(score)", fontsize=9)
     cbar.ax.tick_params(labelsize=8)
 
-    _footer(fig, 3, 3)
+    _footer(fig, page, total)
     pdf.savefig(fig)
     plt.close(fig)

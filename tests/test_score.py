@@ -14,7 +14,9 @@ from tide.score import (
     REGIMES,
     Cell,
     OperatingPoint,
+    Phase,
     compute_tide,
+    compute_tide_both,
     intersect_measurements,
     regime_of,
 )
@@ -31,10 +33,28 @@ def _cell(model: str = "m1", tp: int = 4, isl: int = 1024, osl: int = 1024) -> C
     )
 
 
-def _point(conc: int, product: float) -> OperatingPoint:
-    """A point with T/G * intvty = product, split evenly for convenience."""
-    root = math.sqrt(product)
-    return OperatingPoint(concurrency=conc, throughput_per_gpu=root, interactivity=root)
+def _point(
+    conc: int,
+    product: float,
+    *,
+    prefill_product: float | None = None,
+) -> OperatingPoint:
+    """A point with throughput × interactivity = product (split evenly for convenience).
+
+    If prefill_product is None, both phases get the same product — convenient
+    for tests that only care about one phase's behavior.
+    """
+    if prefill_product is None:
+        prefill_product = product
+    decode_root = math.sqrt(product)
+    prefill_root = math.sqrt(prefill_product)
+    return OperatingPoint(
+        concurrency=conc,
+        decode_throughput_per_gpu=decode_root,
+        decode_interactivity=decode_root,
+        prefill_throughput_per_gpu=prefill_root,
+        prefill_interactivity=prefill_root,
+    )
 
 
 # ---------- regime_of ----------
@@ -202,8 +222,8 @@ def test_intersect_keeps_shared_cells_and_concs():
     assert sorted(p.concurrency for p in a_i[cell_a]) == [4, 8]
     assert sorted(p.concurrency for p in b_i[cell_a]) == [4, 8]
     # Values preserved correctly
-    a_by_conc = {p.concurrency: p.product for p in a_i[cell_a]}
-    b_by_conc = {p.concurrency: p.product for p in b_i[cell_a]}
+    a_by_conc = {p.concurrency: p.product(Phase.DECODE) for p in a_i[cell_a]}
+    b_by_conc = {p.concurrency: p.product(Phase.DECODE) for p in b_i[cell_a]}
     assert math.isclose(a_by_conc[4], 100, rel_tol=1e-9)
     assert math.isclose(b_by_conc[4], 150, rel_tol=1e-9)
 
@@ -413,3 +433,134 @@ def test_geomean_damping_scales_with_regime_count():
     assert math.isclose(r_new.headline / r_old.headline, 16 ** 0.25, rel_tol=1e-9)
     # The R1 vector reports the full 16x
     assert math.isclose(r_new.regime_scores[0] / r_old.regime_scores[0], 16.0, rel_tol=1e-9)
+
+
+# ---------- prefill phase ----------
+#
+# Decode TIDE captures steady-state token generation. Prefill TIDE captures
+# first-token / context-processing throughput separately. They are reported
+# as parallel numbers — a change can move one without moving the other.
+
+
+def test_decode_and_prefill_phases_are_scored_independently():
+    """A point with decode product=100 and prefill product=10000 should yield
+    headline=100 under DECODE and headline=10000 under PREFILL — same data,
+    two answers.
+    """
+    cell = _cell()
+    p = _point(conc=4, product=100.0, prefill_product=10_000.0)
+    measurements = {cell: [p]}
+
+    decode = compute_tide(measurements, phase=Phase.DECODE, broken_floor=0)
+    prefill = compute_tide(measurements, phase=Phase.PREFILL, broken_floor=0)
+
+    assert decode.phase == Phase.DECODE
+    assert prefill.phase == Phase.PREFILL
+    assert math.isclose(decode.headline, 100.0, rel_tol=1e-9)
+    assert math.isclose(prefill.headline, 10_000.0, rel_tol=1e-9)
+
+
+def test_prefill_gain_does_not_move_decode_headline():
+    """A kernel update that doubles prefill throughput without touching decode
+    should leave Decode TIDE unchanged and double Prefill TIDE.
+
+    Real-world analog: a paged-attention prefill kernel optimization that
+    helps TTFT but doesn't affect steady-state decode performance.
+    """
+    cell = _cell()
+    pts_old = [_point(conc=c, product=100.0, prefill_product=400.0)
+               for c in (4, 8, 32, 128)]
+    pts_new = [_point(conc=c, product=100.0, prefill_product=1600.0)  # 4x prefill
+               for c in (4, 8, 32, 128)]
+
+    decode_old, prefill_old = compute_tide_both({cell: pts_old}, broken_floor=0)
+    decode_new, prefill_new = compute_tide_both({cell: pts_new}, broken_floor=0)
+
+    # Decode unchanged
+    assert math.isclose(decode_new.headline / decode_old.headline, 1.0, rel_tol=1e-9)
+    # Prefill quadrupled
+    assert math.isclose(prefill_new.headline / prefill_old.headline, 4.0, rel_tol=1e-9)
+
+
+def test_decode_regression_with_prefill_gain_shows_in_separate_headlines():
+    """A change that trades decode for prefill (e.g. larger prefill batches
+    that hurt decode interactivity) shows movement in OPPOSITE directions —
+    impossible to detect with a single combined number.
+    """
+    cell = _cell()
+    pts_old = [_point(conc=c, product=400.0, prefill_product=400.0)
+               for c in (4, 8, 32, 128)]
+    # Decode halved, prefill doubled
+    pts_new = [_point(conc=c, product=200.0, prefill_product=800.0)
+               for c in (4, 8, 32, 128)]
+
+    decode_old, prefill_old = compute_tide_both({cell: pts_old}, broken_floor=0)
+    decode_new, prefill_new = compute_tide_both({cell: pts_new}, broken_floor=0)
+
+    assert math.isclose(decode_new.headline / decode_old.headline, 0.5, rel_tol=1e-9)
+    assert math.isclose(prefill_new.headline / prefill_old.headline, 2.0, rel_tol=1e-9)
+
+
+def test_prefill_broken_floor_excludes_zero_prefill_data():
+    """When the loader couldn't extract prefill metrics (encoded as 0.0), the
+    broken_floor should exclude those points from the prefill score while
+    leaving the decode score unaffected.
+    """
+    cell = _cell()
+    # All four concs have decode data; only two have prefill data
+    pts = [
+        OperatingPoint(concurrency=4,
+                       decode_throughput_per_gpu=10, decode_interactivity=10,
+                       prefill_throughput_per_gpu=0, prefill_interactivity=0),
+        OperatingPoint(concurrency=8,
+                       decode_throughput_per_gpu=20, decode_interactivity=10,
+                       prefill_throughput_per_gpu=30, prefill_interactivity=30),
+        OperatingPoint(concurrency=32,
+                       decode_throughput_per_gpu=30, decode_interactivity=10,
+                       prefill_throughput_per_gpu=40, prefill_interactivity=40),
+        OperatingPoint(concurrency=128,
+                       decode_throughput_per_gpu=40, decode_interactivity=10,
+                       prefill_throughput_per_gpu=0, prefill_interactivity=0),
+    ]
+
+    decode = compute_tide({cell: pts}, phase=Phase.DECODE, broken_floor=5.0)
+    prefill = compute_tide({cell: pts}, phase=Phase.PREFILL, broken_floor=5.0)
+
+    # Decode: all four regimes survive
+    assert set(decode.regime_scores) == {0, 1, 2, 3}
+    # Prefill: only R2 (conc=8) and R3 (conc=32) survive
+    assert set(prefill.regime_scores) == {1, 2}
+
+
+def test_compute_tide_both_returns_paired_results():
+    """compute_tide_both is the convenience entry point; it should return the
+    same numbers as calling compute_tide twice with explicit phases.
+    """
+    cell = _cell()
+    pts = [_point(conc=c, product=100.0 * c, prefill_product=200.0 * c)
+           for c in (4, 8, 32, 128)]
+    measurements = {cell: pts}
+
+    decode_solo = compute_tide(measurements, phase=Phase.DECODE, broken_floor=0)
+    prefill_solo = compute_tide(measurements, phase=Phase.PREFILL, broken_floor=0)
+    decode_pair, prefill_pair = compute_tide_both(measurements, broken_floor=0)
+
+    assert math.isclose(decode_solo.headline, decode_pair.headline, rel_tol=1e-12)
+    assert math.isclose(prefill_solo.headline, prefill_pair.headline, rel_tol=1e-12)
+    assert decode_pair.phase == Phase.DECODE
+    assert prefill_pair.phase == Phase.PREFILL
+
+
+def test_prefill_uses_correct_metric_combination():
+    """Sanity check the formula: prefill product = prefill_throughput_per_gpu
+    × prefill_interactivity (= input_tput/GPU × ISL/TTFT).
+    """
+    op = OperatingPoint(
+        concurrency=4,
+        decode_throughput_per_gpu=100,    # would give decode product = 100 × 5
+        decode_interactivity=5,
+        prefill_throughput_per_gpu=200,   # prefill product = 200 × 7
+        prefill_interactivity=7,
+    )
+    assert math.isclose(op.product(Phase.DECODE), 100 * 5, rel_tol=1e-12)
+    assert math.isclose(op.product(Phase.PREFILL), 200 * 7, rel_tol=1e-12)
