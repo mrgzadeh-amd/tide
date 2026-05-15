@@ -215,3 +215,201 @@ def test_intersect_drops_cells_with_no_shared_concs():
     a_i, b_i = intersect_measurements(old, new)
     assert a_i == {}
     assert b_i == {}
+
+
+# ---------- regime-imbalance scenarios ----------
+#
+# These tests showcase TIDE's behavior when changes are concentrated in one
+# or a few concurrency regimes — the cases where the headline number alone
+# could be misleading and the per-regime/per-model diagnostics matter most.
+
+
+def _four_regime_cell(
+    r1: float, r2: float, r3: float, r4: float, *, model: str = "m1"
+) -> tuple[Cell, list[OperatingPoint]]:
+    """Build a cell with one point per regime, using the given products."""
+    cell = _cell(model=model)
+    pts = [
+        _point(conc=4, product=r1),    # R1
+        _point(conc=8, product=r2),    # R2
+        _point(conc=32, product=r3),   # R3
+        _point(conc=128, product=r4),  # R4
+    ]
+    return cell, pts
+
+
+def test_outsized_single_regime_gain_is_damped_at_headline():
+    """A 100x win in just R4, others flat, should NOT yield a 100x headline.
+
+    Real-world analog: a heavy-batch kernel optimization that drastically lifts
+    throughput at conc 128+ but doesn't move interactive performance. The
+    headline gets a ~3.16x bump (= 100^(1/4)), the diagnostic R4 vector shows
+    the true 100x, and the user can see immediately where the gain came from.
+    """
+    cell_old, pts_old = _four_regime_cell(100.0, 100.0, 100.0, 100.0)
+    cell_new, pts_new = _four_regime_cell(100.0, 100.0, 100.0, 10_000.0)
+
+    r_old = compute_tide({cell_old: pts_old}, broken_floor=0)
+    r_new = compute_tide({cell_new: pts_new}, broken_floor=0)
+
+    # Headline: geomean(100, 100, 100, 10000) ^ 1 = 10**(2+2+2+4 / 4) = 10**2.5
+    expected_headline = 10 ** 2.5
+    assert math.isclose(r_new.headline, expected_headline, rel_tol=1e-9)
+    headline_ratio = r_new.headline / r_old.headline
+    assert math.isclose(headline_ratio, 10 ** 0.5, rel_tol=1e-9)  # ~3.16x
+
+    # Per-regime vector shows the truth
+    assert math.isclose(r_new.regime_scores[3] / r_old.regime_scores[3],
+                        100.0, rel_tol=1e-9)
+    for r in (0, 1, 2):
+        assert math.isclose(r_new.regime_scores[r] / r_old.regime_scores[r],
+                            1.0, rel_tol=1e-9)
+
+
+def test_single_regime_regression_can_be_hidden_in_flat_headline():
+    """R1-R3 each improve 2x, R4 regresses 16x — headline stays flat.
+
+    Real-world analog: a scheduler rewrite that helps interactive and moderate
+    batch but tanks heavy-batch. Headline geomean is ~unchanged. Without the
+    R4 diagnostic, the regression is invisible.
+    """
+    cell_old, pts_old = _four_regime_cell(200.0, 200.0, 200.0, 200.0)
+    # R1-R3 doubled to 400; R4 cut to 12.5 (16x regression)
+    cell_new, pts_new = _four_regime_cell(400.0, 400.0, 400.0, 12.5)
+
+    r_old = compute_tide({cell_old: pts_old}, broken_floor=0)
+    r_new = compute_tide({cell_new: pts_new}, broken_floor=0)
+
+    # geomean(400, 400, 400, 12.5) = (400^3 * 12.5)^(1/4) = (8e8)^0.25 ≈ 168.18
+    # Old geomean = 200. Ratio ≈ 0.84 — the headline looks like a mild regression.
+    # If you only saw 0.84, you'd miss BOTH the 2x wins and the 16x loss.
+    expected_new = (400.0 ** 3 * 12.5) ** 0.25
+    assert math.isclose(r_new.headline, expected_new, rel_tol=1e-9)
+
+    # The regime vector tells the real story
+    assert math.isclose(r_new.regime_scores[0] / r_old.regime_scores[0], 2.0, rel_tol=1e-9)
+    assert math.isclose(r_new.regime_scores[1] / r_old.regime_scores[1], 2.0, rel_tol=1e-9)
+    assert math.isclose(r_new.regime_scores[2] / r_old.regime_scores[2], 2.0, rel_tol=1e-9)
+    assert math.isclose(r_new.regime_scores[3] / r_old.regime_scores[3], 0.0625, rel_tol=1e-9)
+
+
+def test_per_model_breakdown_exposes_offsetting_changes_across_models():
+    """One model regresses 4x, two others improve 2x. Headline barely moves.
+
+    Real-world analog: a framework upgrade that helps most models but breaks
+    one. Headline is mildly positive (geomean of 0.25, 2, 2 ≈ 1.0). Per-model
+    breakdown immediately shows model A as the regressing party.
+    """
+    # Each model: one cell, one regime (R1) for simplicity
+    def one_point_cell(model: str, value: float) -> tuple[Cell, list[OperatingPoint]]:
+        return _cell(model=model), [_point(conc=4, product=value)]
+
+    old: dict[Cell, list[OperatingPoint]] = {}
+    new: dict[Cell, list[OperatingPoint]] = {}
+    for m in ["A", "B", "C"]:
+        c_old, p_old = one_point_cell(m, 100.0)
+        c_new, p_new = one_point_cell(m, 25.0 if m == "A" else 200.0)
+        old[c_old] = p_old
+        new[c_new] = p_new
+
+    r_old = compute_tide(old, broken_floor=0)
+    r_new = compute_tide(new, broken_floor=0)
+
+    # Headline: geomean(0.25, 2, 2) of the ratios = (0.25 * 2 * 2) ** (1/3) = 1.0
+    assert math.isclose(r_new.headline / r_old.headline, 1.0, rel_tol=1e-9)
+
+    # Per-model: A regressed, B and C improved
+    assert math.isclose(r_new.per_model_scores["A"] / r_old.per_model_scores["A"],
+                        0.25, rel_tol=1e-9)
+    assert math.isclose(r_new.per_model_scores["B"] / r_old.per_model_scores["B"],
+                        2.0, rel_tol=1e-9)
+    assert math.isclose(r_new.per_model_scores["C"] / r_old.per_model_scores["C"],
+                        2.0, rel_tol=1e-9)
+
+
+def test_coverage_expansion_inflates_uncomparable_score_without_intersection():
+    """New sweep adds R4 coverage. Naive comparison reads as improvement.
+
+    Real-world analog: the new InferenceX snapshot extended concurrency to
+    256 for a config that previously stopped at 64. Without coverage
+    intersection, the cell score jumps from 100 to ~316 just because more
+    high-concurrency data is included. With intersection, the comparison is
+    restricted to the (cell, conc) points present in BOTH runs, and the
+    inflation vanishes.
+    """
+    cell = _cell()
+    # Baseline: only R1-R3 swept, all 100
+    old = {cell: [
+        _point(conc=4, product=100.0),   # R1
+        _point(conc=8, product=100.0),   # R2
+        _point(conc=32, product=100.0),  # R3
+    ]}
+    # New: R1-R3 still 100, R4 added with a high value
+    new = {cell: [
+        _point(conc=4, product=100.0),
+        _point(conc=8, product=100.0),
+        _point(conc=32, product=100.0),
+        _point(conc=128, product=10_000.0),  # newly-swept R4
+    ]}
+
+    # WITHOUT intersection: inflated
+    r_old_naive = compute_tide(old, broken_floor=0)
+    r_new_naive = compute_tide(new, broken_floor=0)
+    # Old cell-score = geomean(100, 100, 100) = 100
+    # New cell-score = geomean(100, 100, 100, 10000) = 10**2.5
+    naive_ratio = r_new_naive.headline / r_old_naive.headline
+    assert math.isclose(naive_ratio, 10 ** 0.5, rel_tol=1e-9)  # spurious 3.16x
+
+    # WITH intersection: restricted to common (cell, conc) points
+    old_i, new_i = intersect_measurements(old, new)
+    r_old_int = compute_tide(old_i, broken_floor=0)
+    r_new_int = compute_tide(new_i, broken_floor=0)
+    intersected_ratio = r_new_int.headline / r_old_int.headline
+    assert math.isclose(intersected_ratio, 1.0, rel_tol=1e-9)  # no spurious gain
+
+
+def test_broken_regime_floored_out_does_not_pull_down_headline():
+    """A regime where every point is below the broken floor is treated as
+    "regime not measured" — it gets excluded rather than dragging the geomean.
+
+    Real-world analog: dsv4 sglang-fp8 on mi355x reported throughputs around
+    0.1 (clearly broken). Without the floor, the cell score collapses toward
+    zero. With the floor, the bad regime is dropped and the surviving regimes
+    score normally, with the dropped regime reported as a coverage signal
+    (cells_excluded count).
+    """
+    cell = _cell()
+    pts = [
+        _point(conc=4, product=100.0),   # R1: working
+        _point(conc=8, product=400.0),   # R2: working
+        _point(conc=32, product=1600.0), # R3: working
+        _point(conc=128, product=0.5),   # R4: broken (< floor=5)
+    ]
+
+    r = compute_tide({cell: pts}, broken_floor=5.0)
+    # Only R1-R3 survive: geomean(100, 400, 1600) = (100*400*1600)^(1/3) = (6.4e7)^(1/3) = 400
+    assert math.isclose(r.headline, 400.0, rel_tol=1e-9)
+    # R4 is absent from the regime vector
+    assert 3 not in r.regime_scores
+    # Cell still counts as used (had ≥1 surviving regime)
+    assert r.cells_used == 1
+
+
+def test_geomean_damping_scales_with_regime_count():
+    """A k-fold gain in a single regime moves the headline by k^(1/N_regimes).
+
+    This is the design property that makes TIDE robust to "hero result"
+    optimizations that only help one operating point. The damping is by
+    design — diagnostics expose the raw win for inspection.
+    """
+    cell_old, pts_old = _four_regime_cell(100.0, 100.0, 100.0, 100.0)
+    # 16x gain in just R1 only
+    cell_new, pts_new = _four_regime_cell(1600.0, 100.0, 100.0, 100.0)
+
+    r_old = compute_tide({cell_old: pts_old}, broken_floor=0)
+    r_new = compute_tide({cell_new: pts_new}, broken_floor=0)
+
+    # 16x in one of 4 regimes → headline moves by 16^(1/4) = 2x
+    assert math.isclose(r_new.headline / r_old.headline, 16 ** 0.25, rel_tol=1e-9)
+    # The R1 vector reports the full 16x
+    assert math.isclose(r_new.regime_scores[0] / r_old.regime_scores[0], 16.0, rel_tol=1e-9)
